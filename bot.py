@@ -56,12 +56,30 @@ def send(chat_id, text, markup=None):
     api("sendMessage", **params)
 
 
+ACCOUNTS_FILE = BASE / "accounts.json"
+waiting_email = set()
+
+
+def load_accounts():
+    if ACCOUNTS_FILE.exists():
+        return json.loads(ACCOUNTS_FILE.read_text())
+    return {}
+
+
+def save_account(user_id, email):
+    accounts = load_accounts()
+    accounts[str(user_id)] = {"email": email, "connected": False,
+                              "at": datetime.now().isoformat(timespec="seconds")}
+    ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
+
+
 def menu():
     return {"inline_keyboard": [
         [{"text": "📊 گزارش تیم", "callback_data": "report"}],
         [{"text": "🏋️ تمرین بازیکنان", "callback_data": "training"},
          {"text": "🧑‍⚕️ متخصص‌ها", "callback_data": "specialists"}],
-        [{"text": "🔄 به‌روزرسانی وضعیت", "callback_data": "refresh"}],
+        [{"text": "🔄 به‌روزرسانی وضعیت", "callback_data": "refresh"},
+         {"text": "🔗 اتصال حساب OSM", "callback_data": "connect"}],
     ]}
 
 
@@ -95,8 +113,11 @@ def handle_message(msg):
     chat_id = msg["chat"]["id"]
     user_id = msg["from"]["id"]
     text = msg.get("text", "")
-    if user_id != ADMIN_ID:
-        send(chat_id, "این ربات فعلاً شخصی است 🔒")
+    if user_id in waiting_email and "@" in text:
+        waiting_email.discard(user_id)
+        save_account(user_id, text.strip())
+        queue_action(f"connect:{text.strip()}", user_id)
+        send(chat_id, "✅ ایمیل حسابت ثبت شد. کوپر کد ورود رو به ایمیلت می‌فرسته و وصلش می‌کنه؛ وقتی وصل شد خبرت می‌کنم.", menu())
         return
     if text.strip().lower() in ("/creator", "/credit"):
         send(chat_id, "🤖 این ربات و کدهای آن توسط Mani. N نوشته شده است.")
@@ -109,8 +130,9 @@ def handle_callback(cb):
     chat_id = cb["message"]["chat"]["id"]
     user_id = cb["from"]["id"]
     data = cb.get("data", "")
-    if user_id != ADMIN_ID:
-        send(chat_id, "این ربات فعلاً شخصی است 🔒")
+    if data == "connect":
+        waiting_email.add(user_id)
+        send(chat_id, "🔗 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
         return
     if data == "report":
         send(chat_id, report_text(), menu())
