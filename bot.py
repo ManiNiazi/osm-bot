@@ -180,14 +180,8 @@ def handle_callback(cb):
     user_id = cb["from"]["id"]
     data = cb.get("data", "")
     if data == "connect":
-        send(chat_id, "🔗 چطور وصل بشم؟", {"inline_keyboard": [
-            [{"text": "🔑 نام کاربری و رمز", "callback_data": "connect_password"}],
-            [{"text": "📧 کد یکبارمصرف ایمیل", "callback_data": "connect_code"}],
-        ]})
-        return
-    if data == "connect_password":
-        waiting_password[user_id] = None
-        send(chat_id, "🔑 نام کاربری یا ایمیل حسابت رو بفرست:")
+        waiting_email.add(user_id)
+        send(chat_id, "📧 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
         return
     if data == "connect_code":
         waiting_email.add(user_id)
