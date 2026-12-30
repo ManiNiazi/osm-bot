@@ -43,3 +43,39 @@ class OsmApi:
 
     def accounts(self):
         return self.get("/user/accounts")
+
+    def post(self, path, data=None):
+        r = self.http.post(f"{BASE}/{path.lstrip('/')}", data=data or {}, headers=self._headers())
+        return r.status_code, r.text[:1000]
+
+    def put(self, path, data=None):
+        r = self.http.put(f"{BASE}/{path.lstrip('/')}", data=data or {}, headers=self._headers())
+        return r.status_code, r.text[:1000]
+
+    def league_team(self):
+        status, data = self.accounts()
+        if status != 200:
+            return None, None, status, data
+        items = data if isinstance(data, list) else data.get("items", [data])
+        for it in items:
+            if isinstance(it, dict):
+                league = it.get("leagueId") or it.get("LeagueId")
+                team = it.get("teamId") or it.get("TeamId")
+                if league and team:
+                    return league, team, status, data
+        return None, None, status, data
+
+    def training_status(self):
+        league, team, status, data = self.league_team()
+        if not league:
+            return status, data
+        return self.get(f"/leagues/{league}/teams/{team}/trainingsessions")
+
+    def specialists(self):
+        return self.get("/user/crew")
+
+    def event_notifications(self):
+        league, team, status, data = self.league_team()
+        if not league:
+            return status, data
+        return self.get(f"/leagues/{league}/eventnotifications")
