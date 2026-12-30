@@ -59,6 +59,7 @@ def send(chat_id, text, markup=None):
 ACCOUNTS_FILE = BASE / "accounts.json"
 waiting_email = set()
 waiting_code = {}
+waiting_password = {}
 
 
 def load_accounts():
@@ -114,6 +115,26 @@ def handle_message(msg):
     chat_id = msg["chat"]["id"]
     user_id = msg["from"]["id"]
     text = msg.get("text", "")
+    if user_id in waiting_password:
+        if waiting_password[user_id] is None:
+            waiting_password[user_id] = text.strip()
+            send(chat_id, "🔒 حالا رمز حسابت رو بفرست:")
+            return
+        username = waiting_password.pop(user_id)
+        send(chat_id, "⏳ دارم وارد حسابت می‌شم...")
+        from osm_api import OsmApi
+        osm = OsmApi()
+        status, _ = osm.login_with_password(username, text.strip())
+        if status == 200 and osm.access_token:
+            accounts = load_accounts()
+            accounts[str(user_id)] = {"email": username, "connected": True,
+                                      "access_token": osm.access_token,
+                                      "refresh_token": osm.refresh_token}
+            ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
+            send(chat_id, "✅ با رمز وارد شدم و حسابت وصل شد! حالا دکمه‌ها مستقیم و در لحظه انجام می‌شن.", menu())
+        else:
+            send(chat_id, f"❌ ورود با رمز ناموفق بود (خطای {status}). نام کاربری و رمز رو چک کن و دوباره از دکمه اتصال تلاش کن.", menu())
+        return
     if user_id in waiting_email and "@" in text:
         waiting_email.discard(user_id)
         email = text.strip()
@@ -123,9 +144,14 @@ def handle_message(msg):
         status, _ = OsmApi().request_code(email)
         if status == 200:
             waiting_code[user_id] = email
-            send(chat_id, "📧 کد ورود به ایمیلت رفت. کد رو همین‌جا بفرست:")
+            send(chat_id, "📧 کد ورود به ایمیلت رفت (ممکنه چند دقیقه طول بکشه یا بره اسپم). کد رو همین‌جا بفرست؛ اگه نیومد بنویس: دوباره")
         else:
             send(chat_id, f"❌ ارسال کد ناموفق بود (خطای {status}). ایمیل رو چک کن و دوباره تلاش کن.", menu())
+        return
+    if user_id in waiting_code and text.strip() == "دوباره":
+        from osm_api import OsmApi
+        status, _ = OsmApi().request_code(waiting_code[user_id])
+        send(chat_id, "📧 کد دوباره فرستاده شد؛ اسپم رو هم چک کن و کد رو بفرست:" if status == 200 else f"❌ ارسال دوباره ناموفق بود (خطای {status})")
         return
     if user_id in waiting_code:
         email = waiting_code.pop(user_id)
@@ -154,8 +180,18 @@ def handle_callback(cb):
     user_id = cb["from"]["id"]
     data = cb.get("data", "")
     if data == "connect":
+        send(chat_id, "🔗 چطور وصل بشم؟", {"inline_keyboard": [
+            [{"text": "🔑 نام کاربری و رمز", "callback_data": "connect_password"}],
+            [{"text": "📧 کد یکبارمصرف ایمیل", "callback_data": "connect_code"}],
+        ]})
+        return
+    if data == "connect_password":
+        waiting_password[user_id] = None
+        send(chat_id, "🔑 نام کاربری یا ایمیل حسابت رو بفرست:")
+        return
+    if data == "connect_code":
         waiting_email.add(user_id)
-        send(chat_id, "🔗 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
+        send(chat_id, "📧 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
         return
     if data == "report":
         accounts = load_accounts()
