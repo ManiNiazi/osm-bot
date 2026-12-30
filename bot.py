@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""OSM Manager bot — personal Telegram bot for Mani's Online Soccer Manager team.
+Phase 1: team report, training requests, specialists requests.
+Actions that need the OSM website are queued to actions.jsonl for Cooper to execute
+in the browser and confirm back. Credit: Mani. N
+"""
+import json, os, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+os.environ["NO_PROXY"] = "localhost,127.0.0.1"
+os.environ["no_proxy"] = "localhost,127.0.0.1"
+
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = 8165561855
+BASE = Path(__file__).parent
+STATE_FILE = BASE / "team_state.json"
+ACTIONS_FILE = BASE / "actions.jsonl"
+API = f"https://api.telegram.org/bot{TOKEN}"
+
+try:
+    import httpx
+    _client = httpx.Client(timeout=httpx.Timeout(70.0, connect=10.0),
+                           limits=httpx.Limits(max_keepalive_connections=10))
+except Exception:
+    _client = None
+
+_pool = ThreadPoolExecutor(max_workers=8)
+_offset = 0
+
+
+def api(method, **params):
+    try:
+        if _client is not None:
+            r = _client.post(f"{API}/{method}", json=params)
+            data = r.json()
+        else:
+            import subprocess
+            r = subprocess.run(["curl", "-s", "-m", "70", "-X", "POST", f"{API}/{method}",
+                                "-H", "Content-Type: application/json",
+                                "-d", json.dumps(params)], capture_output=True, text=True)
+            data = json.loads(r.stdout or "{}")
+        if not data.get("ok"):
+            print(f"api {method} failed: {data}", flush=True)
+        return data
+    except Exception as e:
+        print(f"api {method} error: {e}", flush=True)
+        return {}
+
+
+def send(chat_id, text, markup=None):
+    params = {"chat_id": chat_id, "text": text}
+    if markup:
+        params["reply_markup"] = markup
+    api("sendMessage", **params)
+
+
+def menu():
+    return {"inline_keyboard": [
+        [{"text": "📊 گزارش تیم", "callback_data": "report"}],
+        [{"text": "🏋️ تمرین بازیکنان", "callback_data": "training"},
+         {"text": "🧑‍⚕️ متخصص‌ها", "callback_data": "specialists"}],
+        [{"text": "🔄 به‌روزرسانی وضعیت", "callback_data": "refresh"}],
+    ]}
+
+
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {"team": "پیکان (لیگ ایران)", "phase": "پیش‌فصل", "budget": "2.5M",
+            "team_value": "35.4M", "next_match": "آبی‌پوشان (حدود ۳ روز دیگر)",
+            "note": "ترکیب ناقص است: مهاجم نوک و نیمکت خالی‌اند.",
+            "updated": "2026-12-30"}
+
+
+def report_text():
+    s = load_state()
+    return (f"⚽ گزارش تیم {s['team']}\n\n"
+            f"📅 وضعیت: {s['phase']}\n"
+            f"💰 بودجه: {s['budget']} | ارزش تیم: {s['team_value']}\n"
+            f"🏟 بازی بعدی: {s['next_match']}\n"
+            f"⚠️ {s['note']}\n\n"
+            f"🕐 آخرین به‌روزرسانی: {s['updated']}")
+
+
+def queue_action(action, user_id):
+    with open(ACTIONS_FILE, "a") as f:
+        f.write(json.dumps({"action": action, "user_id": user_id,
+                            "at": datetime.now().isoformat(timespec="seconds"),
+                            "status": "pending"}, ensure_ascii=False) + "\n")
+
+
+def handle_message(msg):
+    chat_id = msg["chat"]["id"]
+    user_id = msg["from"]["id"]
+    text = msg.get("text", "")
+    if user_id != ADMIN_ID:
+        send(chat_id, "این ربات فعلاً شخصی است 🔒")
+        return
+    if text.strip().lower() in ("/creator", "/credit"):
+        send(chat_id, "🤖 این ربات و کدهای آن توسط Mani. N نوشته شده است.")
+        return
+    send(chat_id, "سلام مانی ⚽ مدیر تیم OSM در خدمته. چی کار کنیم؟", menu())
+
+
+def handle_callback(cb):
+    api("answerCallbackQuery", callback_query_id=cb["id"])
+    chat_id = cb["message"]["chat"]["id"]
+    user_id = cb["from"]["id"]
+    data = cb.get("data", "")
+    if user_id != ADMIN_ID:
+        send(chat_id, "این ربات فعلاً شخصی است 🔒")
+        return
+    if data == "report":
+        send(chat_id, report_text(), menu())
+    elif data == "training":
+        queue_action("training", user_id)
+        send(chat_id, "🏋️ درخواست تمرین ثبت شد؛ کوپر تو سایت انجامش می‌ده و خبرت می‌کنه.", menu())
+    elif data == "specialists":
+        queue_action("specialists", user_id)
+        send(chat_id, "🧑‍⚕️ درخواست استخدام متخصص‌ها ثبت شد؛ کوپر تو سایت انجامش می‌ده و خبرت می‌کنه.", menu())
+    elif data == "refresh":
+        queue_action("refresh", user_id)
+        send(chat_id, "🔄 درخواست به‌روزرسانی وضعیت تیم ثبت شد؛ کوپر چک می‌کنه و گزارش جدید می‌فرسته.", menu())
+
+
+def main():
+    global _offset
+    print("OSM Bot is running...", flush=True)
+    while True:
+        data = api("getUpdates", offset=_offset, timeout=50,
+                   allowed_updates=["message", "callback_query"])
+        for upd in data.get("result", []):
+            _offset = upd["update_id"] + 1
+            if "message" in upd:
+                _pool.submit(handle_message, upd["message"])
+            elif "callback_query" in upd:
+                _pool.submit(handle_callback, upd["callback_query"])
+        if not data.get("ok"):
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
