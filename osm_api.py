@@ -37,6 +37,17 @@ class OsmApi:
             self.refresh_token = data.get("refresh_token")
         return r.status_code, r.text[:500]
 
+    def login_with_password(self, username, password):
+        r = self.http.post(f"{BASE}/token", data={
+            "userName": username, "password": password, "grant_type": "password",
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if r.status_code == 200:
+            data = r.json()
+            self.access_token = data.get("access_token")
+            self.refresh_token = data.get("refresh_token")
+        return r.status_code, r.text[:500]
+
     def get(self, path):
         r = self.http.get(f"{BASE}/{path.lstrip('/')}", headers=self._headers())
         return r.status_code, (r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text[:1000])
