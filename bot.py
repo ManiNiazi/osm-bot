@@ -170,15 +170,28 @@ def handle_callback(cb):
                 send(chat_id, f"❌ گرفتن وضعیت ناموفق بود (خطای {status})؛ شاید لازم باشد دوباره وصل شوی.", menu())
         else:
             send(chat_id, report_text() + "\n\n🔗 برای گزارش زنده، اول حسابت رو وصل کن.", menu())
-    elif data == "training":
-        queue_action("training", user_id)
-        send(chat_id, "🏋️ درخواست تمرین ثبت شد؛ کوپر تو سایت انجامش می‌ده و خبرت می‌کنه.", menu())
-    elif data == "specialists":
-        queue_action("specialists", user_id)
-        send(chat_id, "🧑‍⚕️ درخواست استخدام متخصص‌ها ثبت شد؛ کوپر تو سایت انجامش می‌ده و خبرت می‌کنه.", menu())
-    elif data == "refresh":
-        queue_action("refresh", user_id)
-        send(chat_id, "🔄 درخواست به‌روزرسانی وضعیت تیم ثبت شد؛ کوپر چک می‌کنه و گزارش جدید می‌فرسته.", menu())
+    elif data in ("training", "specialists", "refresh"):
+        accounts = load_accounts()
+        acc = accounts.get(str(user_id), {})
+        if not acc.get("connected"):
+            send(chat_id, "🔗 اول حسابت رو وصل کن تا مستقیم و در لحظه انجام بشه.", menu())
+            return
+        send(chat_id, "⏳ دارم مستقیم از سرور بازی انجامش می‌دم...")
+        from osm_api import OsmApi
+        api = OsmApi(acc.get("access_token"))
+        if data == "training":
+            status, resp = api.training_status()
+            title = "🏋️ وضعیت تمرین"
+        elif data == "specialists":
+            status, resp = api.specialists()
+            title = "🧑‍⚕️ متخصص‌ها"
+        else:
+            status, resp = api.event_notifications()
+            title = "🔄 آخرین وضعیت و اعلان‌ها"
+        if status == 200:
+            send(chat_id, f"{title} ✅\n{json.dumps(resp, ensure_ascii=False)[:3000] if not isinstance(resp, str) else resp[:3000]}", menu())
+        else:
+            send(chat_id, f"{title}: سرور بازی خطای {status} داد.\n{str(resp)[:500]}", menu())
 
 
 def main():
