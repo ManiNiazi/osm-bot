@@ -58,6 +58,7 @@ def send(chat_id, text, markup=None):
 
 ACCOUNTS_FILE = BASE / "accounts.json"
 waiting_email = set()
+waiting_code = {}
 
 
 def load_accounts():
@@ -115,9 +116,31 @@ def handle_message(msg):
     text = msg.get("text", "")
     if user_id in waiting_email and "@" in text:
         waiting_email.discard(user_id)
-        save_account(user_id, text.strip())
-        queue_action(f"connect:{text.strip()}", user_id)
-        send(chat_id, "✅ ایمیل حسابت ثبت شد. کوپر کد ورود رو به ایمیلت می‌فرسته و وصلش می‌کنه؛ وقتی وصل شد خبرت می‌کنم.", menu())
+        email = text.strip()
+        save_account(user_id, email)
+        send(chat_id, "⏳ دارم کد ورود رو به ایمیلت می‌فرستم...")
+        from osm_api import OsmApi
+        status, _ = OsmApi().request_code(email)
+        if status == 200:
+            waiting_code[user_id] = email
+            send(chat_id, "📧 کد ورود به ایمیلت رفت. کد رو همین‌جا بفرست:")
+        else:
+            send(chat_id, f"❌ ارسال کد ناموفق بود (خطای {status}). ایمیل رو چک کن و دوباره تلاش کن.", menu())
+        return
+    if user_id in waiting_code:
+        email = waiting_code.pop(user_id)
+        from osm_api import OsmApi
+        api = OsmApi()
+        status, _ = api.login_with_code(email, text.strip())
+        if status == 200 and api.access_token:
+            accounts = load_accounts()
+            accounts[str(user_id)] = {"email": email, "connected": True,
+                                      "access_token": api.access_token,
+                                      "refresh_token": api.refresh_token}
+            ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
+            send(chat_id, "✅ حسابت وصل شد! حالا دکمه‌ها مستقیم و در لحظه روی حسابت انجام می‌شن.", menu())
+        else:
+            send(chat_id, f"❌ ورود ناموفق بود (خطای {status}). دوباره از دکمه اتصال تلاش کن.", menu())
         return
     if text.strip().lower() in ("/creator", "/credit"):
         send(chat_id, "🤖 این ربات و کدهای آن توسط Mani. N نوشته شده است.")
@@ -135,7 +158,18 @@ def handle_callback(cb):
         send(chat_id, "🔗 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
         return
     if data == "report":
-        send(chat_id, report_text(), menu())
+        accounts = load_accounts()
+        acc = accounts.get(str(user_id), {})
+        if acc.get("connected"):
+            send(chat_id, "⏳ دارم وضعیت تیمت رو زنده از سرور بازی می‌گیرم...")
+            from osm_api import OsmApi
+            status, data_resp = OsmApi(acc.get("access_token")).accounts()
+            if status == 200:
+                send(chat_id, f"⚽ حساب وصل است ✅\n{json.dumps(data_resp, ensure_ascii=False)[:3000]}", menu())
+            else:
+                send(chat_id, f"❌ گرفتن وضعیت ناموفق بود (خطای {status})؛ شاید لازم باشد دوباره وصل شوی.", menu())
+        else:
+            send(chat_id, report_text() + "\n\n🔗 برای گزارش زنده، اول حسابت رو وصل کن.", menu())
     elif data == "training":
         queue_action("training", user_id)
         send(chat_id, "🏋️ درخواست تمرین ثبت شد؛ کوپر تو سایت انجامش می‌ده و خبرت می‌کنه.", menu())
