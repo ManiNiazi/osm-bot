@@ -130,13 +130,13 @@ def handle_message(msg):
     if user_id in waiting_code:
         email = waiting_code.pop(user_id)
         from osm_api import OsmApi
-        api = OsmApi()
-        status, _ = api.login_with_code(email, text.strip())
-        if status == 200 and api.access_token:
+        osm = OsmApi()
+        status, _ = osm.login_with_code(email, text.strip())
+        if status == 200 and osm.access_token:
             accounts = load_accounts()
             accounts[str(user_id)] = {"email": email, "connected": True,
-                                      "access_token": api.access_token,
-                                      "refresh_token": api.refresh_token}
+                                      "access_token": osm.access_token,
+                                      "refresh_token": osm.refresh_token}
             ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
             send(chat_id, "✅ حسابت وصل شد! حالا دکمه‌ها مستقیم و در لحظه روی حسابت انجام می‌شن.", menu())
         else:
@@ -178,15 +178,15 @@ def handle_callback(cb):
             return
         send(chat_id, "⏳ دارم مستقیم از سرور بازی انجامش می‌دم...")
         from osm_api import OsmApi
-        api = OsmApi(acc.get("access_token"))
+        osm = OsmApi(acc.get("access_token"))
         if data == "training":
-            status, resp = api.training_status()
+            status, resp = osm.training_status()
             title = "🏋️ وضعیت تمرین"
         elif data == "specialists":
-            status, resp = api.specialists()
+            status, resp = osm.specialists()
             title = "🧑‍⚕️ متخصص‌ها"
         else:
-            status, resp = api.event_notifications()
+            status, resp = osm.event_notifications()
             title = "🔄 آخرین وضعیت و اعلان‌ها"
         if status == 200:
             send(chat_id, f"{title} ✅\n{json.dumps(resp, ensure_ascii=False)[:3000] if not isinstance(resp, str) else resp[:3000]}", menu())
@@ -202,10 +202,16 @@ def main():
                    allowed_updates=["message", "callback_query"])
         for upd in data.get("result", []):
             _offset = upd["update_id"] + 1
+            print("update:", list(upd.keys()), flush=True)
+            def run(fn, arg):
+                try:
+                    fn(arg)
+                except Exception as e:
+                    import traceback; traceback.print_exc()
             if "message" in upd:
-                _pool.submit(handle_message, upd["message"])
+                _pool.submit(run, handle_message, upd["message"])
             elif "callback_query" in upd:
-                _pool.submit(handle_callback, upd["callback_query"])
+                _pool.submit(run, handle_callback, upd["callback_query"])
         if not data.get("ok"):
             time.sleep(3)
 
