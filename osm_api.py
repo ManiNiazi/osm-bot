@@ -23,14 +23,13 @@ class OsmApi:
 
     def request_code(self, email):
         r = self.http.post(f"{BASE}/authorizationcodes",
-                           data={"EmailAddress": email})
+                           json={"emailAddress": email})
         return r.status_code, r.text[:500]
 
     def login_with_code(self, email, code):
-        r = self.http.post(f"{BASE}/token", data={
+        r = self.http.post(f"{BASE}/token", json={
             "userName": email, "code": code, "grant_type": "authorization_code",
-            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
-            headers={"Content-Type": "application/x-www-form-urlencoded"})
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
         if r.status_code == 200:
             data = r.json()
             self.access_token = data.get("access_token")
@@ -38,10 +37,9 @@ class OsmApi:
         return r.status_code, r.text[:500]
 
     def login_with_password(self, username, password):
-        r = self.http.post(f"{BASE}/token", data={
+        r = self.http.post(f"{BASE}/token", json={
             "userName": username, "password": password, "grant_type": "password",
-            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
-            headers={"Content-Type": "application/x-www-form-urlencoded"})
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
         if r.status_code == 200:
             data = r.json()
             self.access_token = data.get("access_token")
