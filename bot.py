@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""OSM Manager bot — personal Telegram bot for Mani's Online Soccer Manager team.
-Phase 1: team report, training requests, specialists requests.
-Actions that need the OSM website are queued to actions.jsonl for Cooper to execute
-in the browser and confirm back. Credit: Mani. N
+"""مدیر تیم | OSM Manager — Telegram bot that manages Mani's Online Soccer
+Manager team instantly, inside the bot, via the game's own web API.
+Credit: Mani. N
 """
-import json, os, threading, time
+import json, os, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -13,237 +12,273 @@ os.environ["NO_PROXY"] = "localhost,127.0.0.1"
 os.environ["no_proxy"] = "localhost,127.0.0.1"
 
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = 8165561855
 BASE = Path(__file__).parent
-STATE_FILE = BASE / "team_state.json"
-ACTIONS_FILE = BASE / "actions.jsonl"
+ACCOUNTS_FILE = BASE / "accounts.json"
+OFFSET_FILE = BASE / "offset.txt"
 API = f"https://api.telegram.org/bot{TOKEN}"
 
-try:
-    import httpx
-    _client = httpx.Client(timeout=httpx.Timeout(70.0, connect=10.0),
-                           limits=httpx.Limits(max_keepalive_connections=10))
-except Exception:
-    _client = None
-
+import httpx
+_client = httpx.Client(timeout=httpx.Timeout(70.0, connect=10.0),
+                       limits=httpx.Limits(max_keepalive_connections=10))
 _pool = ThreadPoolExecutor(max_workers=8)
-_offset = 0
+_lock = threading.Lock()
+
+# per-user conversation state: {user_id: ("email"|"code", email_or_None)}
+state = {}
 
 
-def api(method, **params):
+def tg(method, **params):
     try:
-        if _client is not None:
-            r = _client.post(f"{API}/{method}", json=params)
-            data = r.json()
-        else:
-            import subprocess
-            r = subprocess.run(["curl", "-s", "-m", "70", "-X", "POST", f"{API}/{method}",
-                                "-H", "Content-Type: application/json",
-                                "-d", json.dumps(params)], capture_output=True, text=True)
-            data = json.loads(r.stdout or "{}")
+        r = _client.post(f"{API}/{method}", json=params)
+        data = r.json()
         if not data.get("ok"):
-            print(f"api {method} failed: {data}", flush=True)
+            print(f"tg {method} failed: {data}", flush=True)
         return data
     except Exception as e:
-        print(f"api {method} error: {e}", flush=True)
+        print(f"tg {method} error: {e}", flush=True)
         return {}
 
 
 def send(chat_id, text, markup=None):
-    params = {"chat_id": chat_id, "text": text}
-    if markup:
-        params["reply_markup"] = markup
-    api("sendMessage", **params)
-
-
-ACCOUNTS_FILE = BASE / "accounts.json"
-waiting_email = set()
-waiting_code = {}
-waiting_password = {}
+    for i in range(0, max(len(text), 1), 3500):
+        params = {"chat_id": chat_id, "text": text[i:i + 3500]}
+        if markup and i + 3500 >= len(text):
+            params["reply_markup"] = markup
+        tg("sendMessage", **params)
 
 
 def load_accounts():
     if ACCOUNTS_FILE.exists():
-        return json.loads(ACCOUNTS_FILE.read_text())
+        try:
+            return json.loads(ACCOUNTS_FILE.read_text())
+        except Exception:
+            return {}
     return {}
 
 
-def save_account(user_id, email):
-    accounts = load_accounts()
-    accounts[str(user_id)] = {"email": email, "connected": False,
-                              "at": datetime.now().isoformat(timespec="seconds")}
-    ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
+def save_accounts(accounts):
+    with _lock:
+        ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
 
 
-def menu():
-    return {"inline_keyboard": [
-        [{"text": "📊 گزارش تیم", "callback_data": "report"}],
-        [{"text": "🏋️ تمرین بازیکنان", "callback_data": "training"},
-         {"text": "🧑‍⚕️ متخصص‌ها", "callback_data": "specialists"}],
-        [{"text": "🔄 به‌روزرسانی وضعیت", "callback_data": "refresh"},
-         {"text": "🔗 اتصال حساب OSM", "callback_data": "connect"}],
-    ]}
+def menu(connected):
+    rows = [
+        [{"text": "📊 گزارش تیم", "callback_data": "report"},
+         {"text": "👥 بازیکنان", "callback_data": "players"}],
+        [{"text": "💰 امور مالی", "callback_data": "finances"},
+         {"text": "🔔 اعلان‌ها", "callback_data": "notifs"}],
+        [{"text": "🔁 نقل‌وانتقالات", "callback_data": "transfers"},
+         {"text": "🎯 تاکتیک", "callback_data": "tactics"}],
+        [{"text": "⚽ چیدن خودکار ترکیب", "callback_data": "autofill"}],
+    ]
+    rows.append([{"text": "🔗 اتصال حساب OSM" if not connected else "🔄 اتصال دوباره حساب",
+                  "callback_data": "connect"}])
+    return {"inline_keyboard": rows}
 
 
-def load_state():
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text())
-    return {"team": "پیکان (لیگ ایران)", "phase": "پیش‌فصل", "budget": "2.5M",
-            "team_value": "35.4M", "next_match": "آبی‌پوشان (حدود ۳ روز دیگر)",
-            "note": "ترکیب ناقص است: مهاجم نوک و نیمکت خالی‌اند.",
-            "updated": "2026-12-30"}
+def is_connected(user_id):
+    return bool(load_accounts().get(str(user_id), {}).get("connected"))
 
 
-def report_text():
-    s = load_state()
-    return (f"⚽ گزارش تیم {s['team']}\n\n"
-            f"📅 وضعیت: {s['phase']}\n"
-            f"💰 بودجه: {s['budget']} | ارزش تیم: {s['team_value']}\n"
-            f"🏟 بازی بعدی: {s['next_match']}\n"
-            f"⚠️ {s['note']}\n\n"
-            f"🕐 آخرین به‌روزرسانی: {s['updated']}")
+def get_osm(user_id):
+    """OsmApi with a valid token; refreshes once if the access token died.
+    Returns (osm, league, team) or (None, None, None) with reason in osm."""
+    from osm_api import OsmApi
+    acc = load_accounts().get(str(user_id), {})
+    if not acc.get("connected"):
+        return None, None, None
+    osm = OsmApi(acc.get("access_token"), acc.get("refresh_token"))
+    league, team, status, _ = osm.league_team()
+    if status in (401, 403) and acc.get("refresh_token"):
+        rstatus, _ = osm.refresh()
+        if rstatus == 200 and osm.access_token:
+            accounts = load_accounts()
+            accounts[str(user_id)].update(
+                access_token=osm.access_token, refresh_token=osm.refresh_token)
+            save_accounts(accounts)
+            league, team, status, _ = osm.league_team()
+    if status != 200:
+        return ("error", status), None, None
+    return osm, league, team
 
 
-def queue_action(action, user_id):
-    with open(ACTIONS_FILE, "a") as f:
-        f.write(json.dumps({"action": action, "user_id": user_id,
-                            "at": datetime.now().isoformat(timespec="seconds"),
-                            "status": "pending"}, ensure_ascii=False) + "\n")
+def pretty(data, limit=2800):
+    if isinstance(data, str):
+        return data[:limit]
+    return json.dumps(data, ensure_ascii=False, indent=1)[:limit]
 
 
 def handle_message(msg):
     chat_id = msg["chat"]["id"]
     user_id = msg["from"]["id"]
-    text = msg.get("text", "")
-    if user_id in waiting_password:
-        if waiting_password[user_id] is None:
-            waiting_password[user_id] = text.strip()
-            send(chat_id, "🔒 حالا رمز حسابت رو بفرست:")
+    text = (msg.get("text") or "").strip()
+    st = state.get(user_id)
+
+    if text.lower() in ("/creator", "/credit"):
+        send(chat_id, "🤖 این ربات و کدهای آن توسط Mani. N نوشته شده است.")
+        return
+    if text.startswith("/start") or text.startswith("/menu"):
+        state.pop(user_id, None)
+        send(chat_id, "سلام مانی ⚽ مدیر تیم OSM در خدمته.\n"
+                      + ("حسابت وصله ✅ چی کار کنیم؟" if is_connected(user_id)
+                         else "اول حسابت رو وصل کن تا همه‌چیز مستقیم و در لحظه انجام بشه."),
+             menu(is_connected(user_id)))
+        return
+
+    if st and st[0] == "email":
+        if "@" not in text:
+            send(chat_id, "📧 این ایمیل به نظر نمیاد. ایمیل حسابت رو درست بفرست، یا /start بزن برای برگشت به منو.")
             return
-        username = waiting_password.pop(user_id)
+        email = text
+        send(chat_id, "⏳ دارم کد ورود رو به ایمیلت می‌فرستم...")
+        from osm_api import OsmApi
+        status, resp = OsmApi().request_code(email)
+        if status == 200:
+            state[user_id] = ("code", email)
+            send(chat_id, "📧 کد ورود به ایمیلت رفت. کد رو همین‌جا بفرست.\n"
+                          "اگه نیومد، اسپم رو چک کن؛ برای ارسال دوباره بنویس: دوباره")
+        else:
+            state.pop(user_id, None)
+            send(chat_id, f"❌ ارسال کد ناموفق بود (خطای {status}).\n{pretty(resp, 400)}",
+                 menu(is_connected(user_id)))
+        return
+
+    if st and st[0] == "code":
+        email = st[1]
+        if text == "دوباره":
+            from osm_api import OsmApi
+            status, _ = OsmApi().request_code(email)
+            send(chat_id, "📧 کد دوباره فرستاده شد؛ کد جدید رو بفرست:"
+                 if status == 200 else f"❌ ارسال دوباره ناموفق بود (خطای {status})")
+            return
+        code = "".join(ch for ch in text if ch.isdigit())
+        if not code:
+            send(chat_id, "🔢 کد رو به‌صورت عدد بفرست، یا بنویس «دوباره» تا کد جدید بیاد.")
+            return
         send(chat_id, "⏳ دارم وارد حسابت می‌شم...")
         from osm_api import OsmApi
         osm = OsmApi()
-        status, _ = osm.login_with_password(username, text.strip())
+        status, resp = osm.login_with_code(email, code)
         if status == 200 and osm.access_token:
             accounts = load_accounts()
-            accounts[str(user_id)] = {"email": username, "connected": True,
-                                      "access_token": osm.access_token,
-                                      "refresh_token": osm.refresh_token}
-            ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
-            send(chat_id, "✅ با رمز وارد شدم و حسابت وصل شد! حالا دکمه‌ها مستقیم و در لحظه انجام می‌شن.", menu())
+            accounts[str(user_id)] = {
+                "email": email, "connected": True,
+                "access_token": osm.access_token,
+                "refresh_token": osm.refresh_token,
+                "at": datetime.now().isoformat(timespec="seconds")}
+            save_accounts(accounts)
+            state.pop(user_id, None)
+            league, team, lstatus, _ = osm.league_team()
+            extra = (f"\n⚽ تیمت پیدا شد (لیگ {league}، تیم {team})."
+                     if league else "\n⚠️ حسابت وصله ولی تیم فعالی پیدا نشد.")
+            send(chat_id, "✅ حسابت وصل شد!" + extra +
+                 "\nحالا همه دکمه‌ها مستقیم و در لحظه روی حسابت انجام می‌شن.",
+                 menu(True))
         else:
-            send(chat_id, f"❌ ورود با رمز ناموفق بود (خطای {status}). نام کاربری و رمز رو چک کن و دوباره از دکمه اتصال تلاش کن.", menu())
+            send(chat_id, f"❌ ورود ناموفق بود (خطای {status}).\n{pretty(resp, 500)}\n\n"
+                          "کد اشتباه یا منقضی شده؟ بنویس «دوباره» تا کد جدید بیاد، "
+                          "یا /start بزن برای برگشت به منو.")
         return
-    if user_id in waiting_email and "@" in text:
-        waiting_email.discard(user_id)
-        email = text.strip()
-        save_account(user_id, email)
-        send(chat_id, "⏳ دارم کد ورود رو به ایمیلت می‌فرستم...")
-        from osm_api import OsmApi
-        status, _ = OsmApi().request_code(email)
-        if status == 200:
-            waiting_code[user_id] = email
-            send(chat_id, "📧 کد ورود به ایمیلت رفت (ممکنه چند دقیقه طول بکشه یا بره اسپم). کد رو همین‌جا بفرست؛ اگه نیومد بنویس: دوباره")
-        else:
-            send(chat_id, f"❌ ارسال کد ناموفق بود (خطای {status}). ایمیل رو چک کن و دوباره تلاش کن.", menu())
-        return
-    if user_id in waiting_code and text.strip() == "دوباره":
-        from osm_api import OsmApi
-        status, _ = OsmApi().request_code(waiting_code[user_id])
-        send(chat_id, "📧 کد دوباره فرستاده شد؛ اسپم رو هم چک کن و کد رو بفرست:" if status == 200 else f"❌ ارسال دوباره ناموفق بود (خطای {status})")
-        return
-    if user_id in waiting_code:
-        email = waiting_code.pop(user_id)
-        from osm_api import OsmApi
-        osm = OsmApi()
-        status, _ = osm.login_with_code(email, text.strip())
-        if status == 200 and osm.access_token:
-            accounts = load_accounts()
-            accounts[str(user_id)] = {"email": email, "connected": True,
-                                      "access_token": osm.access_token,
-                                      "refresh_token": osm.refresh_token}
-            ACCOUNTS_FILE.write_text(json.dumps(accounts, ensure_ascii=False, indent=2))
-            send(chat_id, "✅ حسابت وصل شد! حالا دکمه‌ها مستقیم و در لحظه روی حسابت انجام می‌شن.", menu())
-        else:
-            send(chat_id, f"❌ ورود ناموفق بود (خطای {status}). دوباره از دکمه اتصال تلاش کن.", menu())
-        return
-    if text.strip().lower() in ("/creator", "/credit"):
-        send(chat_id, "🤖 این ربات و کدهای آن توسط Mani. N نوشته شده است.")
-        return
-    send(chat_id, "سلام مانی ⚽ مدیر تیم OSM در خدمته. چی کار کنیم؟", menu())
+
+    send(chat_id, "سلام مانی ⚽ مدیر تیم OSM در خدمته. چی کار کنیم؟",
+         menu(is_connected(user_id)))
+
+
+def need_connect(chat_id, user_id):
+    send(chat_id, "🔗 اول حسابت رو وصل کن تا مستقیم و در لحظه انجام بشه.",
+         menu(False))
 
 
 def handle_callback(cb):
-    api("answerCallbackQuery", callback_query_id=cb["id"])
+    tg("answerCallbackQuery", callback_query_id=cb["id"])
     chat_id = cb["message"]["chat"]["id"]
     user_id = cb["from"]["id"]
     data = cb.get("data", "")
+
     if data == "connect":
-        waiting_email.add(user_id)
+        state[user_id] = ("email", None)
         send(chat_id, "📧 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
         return
-    if data == "connect_code":
-        waiting_email.add(user_id)
-        send(chat_id, "📧 ایمیل حسابی که باهاش OSM بازی می‌کنی رو بفرست:")
+
+    if not is_connected(user_id):
+        need_connect(chat_id, user_id)
         return
+
+    send(chat_id, "⏳ دارم مستقیم از سرور بازی می‌گیرم...")
+    osm, league, team = get_osm(user_id)
+    if osm is None:
+        need_connect(chat_id, user_id)
+        return
+    if isinstance(osm, tuple):
+        send(chat_id, f"❌ سرور بازی خطای {osm[1]} داد؛ شاید لازم باشد دوباره وصل شوی.",
+             menu(True))
+        return
+    if not league:
+        send(chat_id, "⚠️ حسابت وصله ولی تیم فعالی پیدا نشد؛ اول توی بازی یه تیم بگیر.",
+             menu(True))
+        return
+
     if data == "report":
-        accounts = load_accounts()
-        acc = accounts.get(str(user_id), {})
-        if acc.get("connected"):
-            send(chat_id, "⏳ دارم وضعیت تیمت رو زنده از سرور بازی می‌گیرم...")
-            from osm_api import OsmApi
-            status, data_resp = OsmApi(acc.get("access_token")).accounts()
-            if status == 200:
-                send(chat_id, f"⚽ حساب وصل است ✅\n{json.dumps(data_resp, ensure_ascii=False)[:3000]}", menu())
-            else:
-                send(chat_id, f"❌ گرفتن وضعیت ناموفق بود (خطای {status})؛ شاید لازم باشد دوباره وصل شوی.", menu())
-        else:
-            send(chat_id, report_text() + "\n\n🔗 برای گزارش زنده، اول حسابت رو وصل کن.", menu())
-    elif data in ("training", "specialists", "refresh"):
-        accounts = load_accounts()
-        acc = accounts.get(str(user_id), {})
-        if not acc.get("connected"):
-            send(chat_id, "🔗 اول حسابت رو وصل کن تا مستقیم و در لحظه انجام بشه.", menu())
-            return
-        send(chat_id, "⏳ دارم مستقیم از سرور بازی انجامش می‌دم...")
-        from osm_api import OsmApi
-        osm = OsmApi(acc.get("access_token"))
-        if data == "training":
-            status, resp = osm.training_status()
-            title = "🏋️ وضعیت تمرین"
-        elif data == "specialists":
-            status, resp = osm.specialists()
-            title = "🧑‍⚕️ متخصص‌ها"
-        else:
-            status, resp = osm.event_notifications()
-            title = "🔄 آخرین وضعیت و اعلان‌ها"
+        status, resp = osm.accounts()
+        title = "📊 گزارش حساب و تیم"
+    elif data == "players":
+        status, resp = osm.players(league, team)
+        title = "👥 بازیکنان تیم"
+    elif data == "finances":
+        status, resp = osm.finances(league, team)
+        title = "💰 امور مالی"
+    elif data == "notifs":
+        status, resp = osm.event_notifications(league)
+        title = "🔔 اعلان‌های لیگ"
+    elif data == "transfers":
+        status, resp = osm.transfers(league)
+        title = "🔁 نقل‌وانتقالات لیگ"
+    elif data == "tactics":
+        status, resp = osm.tactics(league, team)
+        title = "🎯 تاکتیک فعلی"
+    elif data == "autofill":
+        status, resp = osm.autofill_lineup(league, team)
+        title = "⚽ چیدن خودکار ترکیب"
         if status == 200:
-            send(chat_id, f"{title} ✅\n{json.dumps(resp, ensure_ascii=False)[:3000] if not isinstance(resp, str) else resp[:3000]}", menu())
-        else:
-            send(chat_id, f"{title}: سرور بازی خطای {status} داد.\n{str(resp)[:500]}", menu())
+            send(chat_id, "✅ ترکیب به‌صورت خودکار چیده شد.", menu(True))
+            return
+    else:
+        return
+
+    if status == 200:
+        send(chat_id, f"{title} ✅\n{pretty(resp)}", menu(True))
+    else:
+        send(chat_id, f"{title}: سرور بازی خطای {status} داد.\n{pretty(resp, 600)}",
+             menu(True))
 
 
 def main():
-    global _offset
+    offset = 0
+    if OFFSET_FILE.exists():
+        try:
+            offset = int(OFFSET_FILE.read_text().strip() or 0)
+        except Exception:
+            offset = 0
     print("OSM Bot is running...", flush=True)
     while True:
-        data = api("getUpdates", offset=_offset, timeout=50,
-                   allowed_updates=["message", "callback_query"])
+        data = tg("getUpdates", offset=offset, timeout=50,
+                  allowed_updates=["message", "callback_query"])
+        if not data.get("ok"):
+            time.sleep(3)
+            continue
         for upd in data.get("result", []):
-            _offset = upd["update_id"] + 1
-            print("update:", list(upd.keys()), flush=True)
+            offset = upd["update_id"] + 1
+            OFFSET_FILE.write_text(str(offset))
+
             def run(fn, arg):
                 try:
                     fn(arg)
-                except Exception as e:
-                    import traceback; traceback.print_exc()
+                except Exception:
+                    traceback.print_exc()
             if "message" in upd:
                 _pool.submit(run, handle_message, upd["message"])
             elif "callback_query" in upd:
                 _pool.submit(run, handle_callback, upd["callback_query"])
-        if not data.get("ok"):
-            time.sleep(3)
 
 
 if __name__ == "__main__":
