@@ -4,7 +4,7 @@ os.environ["NO_PROXY"]="localhost,127.0.0.1"
 os.environ["no_proxy"]="localhost,127.0.0.1"
 import httpx
 
-BASE = "https://web-api.onlinesoccermanager.com/api/v1"
+BASE = "https://web-api.onlinesoccermanager.com/api"
 CLIENT_ID = "jPs3vVbg4uYnxGoyunSiNf1nIqUJmSFnpqJSVgWrJleu6Ak7Ga"
 CLIENT_SECRET = "ePOVDMfAvU8zcyfaxLMtqYSmND3n6vmmKx9ZlVnNGjGkzucMCt"
 
@@ -16,20 +16,22 @@ class OsmApi:
         self.http = httpx.Client(timeout=30)
 
     def _headers(self):
-        h = {"Content-Type": "application/json"}
+        h = {"Content-Type": "application/json", "Accept": "application/json",
+             "PlatformId": "11", "AppVersion": "4.0.103"}
         if self.access_token:
             h["Authorization"] = f"Bearer {self.access_token}"
         return h
 
     def request_code(self, email):
         r = self.http.post(f"{BASE}/authorizationcodes",
-                           json={"emailAddress": email})
+                           json={"emailAddress": email}, headers=self._headers())
         return r.status_code, r.text[:500]
 
     def login_with_code(self, email, code):
-        r = self.http.post(f"{BASE}/token", json={
+        r = self.http.post(f"{BASE}/token", data={
             "userName": email, "code": code, "grant_type": "authorization_code",
-            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+            headers={**self._headers(), "Content-Type": "application/x-www-form-urlencoded"})
         if r.status_code == 200:
             data = r.json()
             self.access_token = data.get("access_token")
@@ -37,9 +39,10 @@ class OsmApi:
         return r.status_code, r.text[:500]
 
     def login_with_password(self, username, password):
-        r = self.http.post(f"{BASE}/token", json={
+        r = self.http.post(f"{BASE}/token", data={
             "userName": username, "password": password, "grant_type": "password",
-            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+            headers={**self._headers(), "Content-Type": "application/x-www-form-urlencoded"})
         if r.status_code == 200:
             data = r.json()
             self.access_token = data.get("access_token")
